@@ -129,11 +129,13 @@ class TestReadOnlyHeader:
             edit_url="https://git.example.com/edit/docs/api/auth.mdx",
             template=(
                 "> Spiegelung von {filename} ({file_basename})\n"
+                "> Pfad: {file_path_stem}\n"
                 "> Bearbeiten: {edit_url} · {synced_at}"
             ),
         )
 
         assert "> Spiegelung von docs/api/auth.mdx (auth)" in rendered
+        assert "Pfad: docs/api/auth" in rendered
         assert "https://git.example.com/edit/docs/api/auth.mdx" in rendered
         assert rendered.endswith("\n\n")
 
