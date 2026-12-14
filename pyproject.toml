@@ -1,6 +1,6 @@
 [project]
 name = "slite-io"
-version = "0.1.0"
+version = "0.2.0"
 description = "Mirror Markdown/MDX documentation into Slite read-only notes"
 readme = "README.md"
 license = { text = "MIT" }

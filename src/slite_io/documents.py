@@ -16,6 +16,13 @@ from slite_io.models import SourceDocument
 H1_RE = re.compile(r"^#[ \t]+(.+?)[ \t]*#*[ \t]*$")
 log = logging.getLogger("slite_io")
 
+HEADER_TEMPLATE_PLACEHOLDERS = (
+    "{filename}",
+    "{file_basename}",
+    "{synced_at}",
+    "{edit_url}",
+)
+
 
 class FrontmatterParser:
     """Split and parse a leading YAML frontmatter block with ruamel."""
@@ -209,6 +216,14 @@ class SourceDocumentLoader:
         )
 
 
+def relative_source_path(path: Path) -> str:
+    """Return a source path relative to the working directory when possible."""
+    try:
+        return path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
 class ReadOnlyHeader:
     """Render the generated read-only notice and edit link."""
 
@@ -224,7 +239,7 @@ class ReadOnlyHeader:
             return None
         try:
             edit_url = template.format(
-                filename=quote(filename, safe=""),
+                filename=quote(filename, safe="/"),
                 file_basename=quote(file_basename, safe=""),
             )
             log.debug("Expanded header edit URL for %r -> %s", filename, edit_url)
@@ -241,8 +256,31 @@ class ReadOnlyHeader:
         source_path: str,
         synced_at: str,
         edit_url: str | None,
+        template: str | None = None,
     ) -> str:
-        """Return the Markdown blockquote prepended to the Slite note."""
+        """Return the header prepended to the Slite note.
+
+        A ``template`` replaces the built-in blockquote and supports the
+        placeholders listed in ``HEADER_TEMPLATE_PLACEHOLDERS``.
+        """
+        if template is not None:
+            values = {
+                "filename": source_path,
+                "file_basename": Path(source_path).stem,
+                "synced_at": synced_at,
+                "edit_url": edit_url or "",
+            }
+            try:
+                rendered = template.format(**values)
+            except KeyError as exc:
+                raise DocumentError(
+                    f"Unknown placeholder {exc} in --header-template; supported: "
+                    + ", ".join(HEADER_TEMPLATE_PLACEHOLDERS)
+                ) from exc
+            except (IndexError, ValueError) as exc:
+                raise DocumentError(f"Invalid --header-template: {exc}") from exc
+            return rendered.rstrip() + "\n\n"
+
         lines = [
             "> [!WARNING]",
             "> **🔒 Read-only mirror — do not edit this note in Slite.**",
@@ -274,15 +312,17 @@ class DocumentRenderer:
         synced_at: str,
         edit_url: str | None,
         include_header: bool = True,
+        header_template: str | None = None,
     ) -> str:
         """Return the final Markdown payload for a Slite note."""
         if not include_header:
             return document.body
         return (
             self.header.render(
-                source_path=document.path.as_posix(),
+                source_path=relative_source_path(document.path),
                 synced_at=synced_at,
                 edit_url=edit_url,
+                template=header_template,
             )
             + document.body
         )

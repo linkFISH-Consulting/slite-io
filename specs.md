@@ -259,7 +259,9 @@ slite-io upload-batch \
   --include-files "scratch/**/*.md"
 ```
 
-- `--target-folder` must already exist. Phase 0 does not create it.
+- `--target-folder` must already exist, unless `--create-parents` is given (see
+  §6.2.1). Without `--create-parents`, a missing folder is a hard error, exactly
+  as before.
 - `--target-folder` is an absolute root-channel path. The first segment is a root
   channel, which may be an organization channel or the personal channel.
 - `upload-batch` expands include/exclude globs against the current working
@@ -273,6 +275,78 @@ slite-io upload-batch \
 - If two files resolve to the same title under the target, both are reported as
   ambiguous and failed; the rest of the batch continues.
 - Deterministic processing order: absolute path, lexicographic.
+
+### 6.2.1 Per-file target folders with `--folder-map`
+
+`--folder-map FILE` lets a consumer repository assign each file to its own
+Slite folder, without `slite-io` ever inferring folder structure from the
+source tree. The consumer owns the mapping; `slite-io` only validates and
+applies it.
+
+**Contract**
+
+- `FILE` is a flat object: source path (string) → target folder path (string).
+  `.yml`/`.yaml` is parsed as YAML with `ruamel.yaml`; `.json` is parsed as
+  JSON. Any other suffix is a load error. There is no third, implicit format.
+- Keys are source paths, resolved the same way `--include-files` resolves
+  paths: cwd-relative or absolute. Keys and values must be strings; any other
+  YAML/JSON type is a load error rather than being coerced into a title.
+- Values are **folder** paths, never full note paths. The note title keeps
+  coming from the document (`frontmatter.title` → `sidebar_label` → first H1 →
+  filename, §8.3), identical to a plain `--target-folder` batch.
+- A target folder path is `/`-separated; the first segment is an existing root
+  channel, exactly like `--target-folder`. A literal `/` inside one folder
+  title is written as `\/`; any other backslash use, including a trailing
+  backslash, is a load error.
+- Segments are trimmed; an empty segment (including an empty target) is a load
+  error.
+
+**Validation (load time, before any Slite API call)**
+
+- Duplicate keys are a hard error in both YAML and JSON — never last-wins.
+- Every source must exist and have suffix `.md` or `.mdx`. `slite-io`
+  deliberately does not apply `.git`/`node_modules`/dotfile heuristics here:
+  mapped files may be generated during CI.
+- The same source listed twice (even under a different spelling that resolves
+  to the same path) is a load error.
+- The same target folder used for many files is allowed.
+
+**Selection interaction**
+
+- A mapped file that the `--include-files`/`--exclude-files` globs did not
+  select is logged as a warning and is never uploaded; it does not fail the
+  batch.
+- An unmapped file falls back to `--target-folder` when one is given.
+- An unmapped file with no `--target-folder` is logged as a warning and
+  skipped — not a failure, and not an upload.
+- `--target-folder` becomes optional once `--folder-map` is given, but at least
+  one of the two is required; otherwise the command is a usage error. Like a
+  malformed map, that is a config error and exits `2` (§6.3).
+
+**`--create-parents`**
+
+- Default off: a missing target folder segment is a hard error, matching
+  Phase 0's original strict resolution. This applies to `--target-folder` too,
+  with or without a folder map.
+- With `--create-parents`, missing segments under an existing root channel are
+  created find-or-create, the same way whether the path came from
+  `--folder-map` or from `--target-folder`.
+- The first path segment is always an existing root channel; `--create-parents`
+  never creates a root channel.
+- Folder creation is reported as its own action, separate from note
+  create/update/skip, so the preview and the summary distinguish folders that
+  already existed from folders that were created (or would be created). The
+  wording is "would create" in preview and "created" in `--apply`, the latter
+  only when the batch has at least one note to create in that folder.
+- Preview (no `--apply`) never creates a folder. A folder that would need
+  creating is treated as empty for duplicate-title detection, since it cannot
+  yet contain any existing notes.
+- Duplicate resolved note titles inside one target folder still fail that
+  file; the same title in two different target folders is allowed, since
+  folders are now a planning dimension, not just a single flat target.
+- Without `--folder-map`, behavior is unchanged from the original flat batch:
+  the same single `--target-folder` resolution, the same strict missing-folder
+  error without `--create-parents`.
 
 ### 6.3 Shared upload options (`upload-single` and `upload-batch`)
 
@@ -317,12 +391,26 @@ Semantics:
 These options affect **only** the generated read-only blockquote prepended to
 the created/updated Slite note. They do not clone, fetch, checkout, select files,
 change the target, or alter the source body. If `--no-header` is used,
-`--header-edit-url` is ignored.
+`--header-edit-url` and `--header-template` are ignored.
 
 | Option | Meaning |
 |---|---|
-| `--header / --no-header` | Prepend the generated read-only blockquote to the Slite note. Default on. |
-| `--header-edit-url TEMPLATE` | Edit URL template. Supported placeholders: `{filename}` (with extension) and `{file_basename}` (without extension). |
+| `--header / --no-header` | Prepend the generated read-only header to the Slite note. Default on. |
+| `--header-edit-url TEMPLATE` | Edit URL template. Supported placeholders: `{filename}` (cwd-relative path with extension) and `{file_basename}` (without extension). |
+| `--header-template TEMPLATE` | Replaces the built-in header. Supported placeholders: `{filename}`, `{file_basename}`, `{synced_at}`, and `{edit_url}`. Takes precedence over the built-in header. |
+
+`--header-template` rules:
+
+- `{filename}` is the cwd-relative source path with slashes preserved,
+  for example `docs/api/auth.mdx`.
+- `{file_basename}` is the file name without extension, for example `auth`.
+- `{synced_at}` is the sync timestamp, for example `2026-11-03 14:05 UTC`.
+- `{edit_url}` is the expanded `--header-edit-url`, or an empty string when no
+  edit URL is configured.
+- Literal braces must be escaped as `{{` and `}}`.
+- Unknown placeholders are an error.
+- The template output is prepended verbatim; it must include its own Markdown
+  formatting (for example `> ` blockquote prefixes).
 
 `--header` (not an HTTP header) means this block at the top of the Slite note
 body:
@@ -333,7 +421,7 @@ body:
 > This note is generated from the Git repository. Manual changes are overwritten
 > by the next sync.
 >
-> [Edit this file in Git](https://github.com/org/docs/edit/main/auth.mdx)
+> [Edit this file in Git](https://github.com/org/docs/edit/main/docs/api/auth.mdx)
 > · Last synced: 2026-11-03 14:05 UTC
 ```
 
@@ -342,11 +430,11 @@ Worked example:
 ```text
 local file:          docs/api/auth.mdx
 --header-edit-url:   https://github.com/org/docs/edit/main/{filename}
-edit URL:            https://github.com/org/docs/edit/main/auth.mdx
+edit URL:            https://github.com/org/docs/edit/main/docs/api/auth.mdx
 ```
 
-- `{filename}` expands to the source filename with its extension, for example
-  `auth.mdx`.
+- `{filename}` expands to the cwd-relative source path with its extension,
+  keeping slashes, for example `docs/api/auth.mdx`.
 - `{file_basename}` expands to the filename without its extension, for example
   `auth`.
 - If the template is omitted, the header shows the cwd-relative source path
@@ -532,12 +620,16 @@ which are absolute.
   is written.
 - Every remaining path segment is matched against the child notes of the
   previous segment.
-- Phase 0 requires every target folder segment to exist:
+- Phase 0 requires every target folder segment to exist, unless
+  `upload-batch --create-parents` is given (§6.2.1):
   - `upload-single`: the parent path (all but the final title segment) must
-    exist; the note itself may be created.
-  - `upload-batch`: the entire `--target-folder` path must exist.
-- Missing targets raise a clear error. Phase 0 does not create folder notes;
-  `create_parents` is reserved for Phase 1.
+    exist; the note itself may be created. `upload-single` has no
+    `--create-parents` option.
+  - `upload-batch`: the entire `--target-folder` (or `--folder-map` target)
+    path must exist, unless `--create-parents` creates the missing segments.
+- Missing targets raise a clear error by default. `upload-batch
+  --create-parents` creates missing folder segments find-or-create under an
+  existing root channel; the root channel itself is never created.
 - There is deliberately no `--target-id` in Phase 0. The path is the single
   configuration surface, so a renamed Slite folder is a visible configuration
   error rather than a stale opaque ID.

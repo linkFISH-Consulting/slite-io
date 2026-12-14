@@ -5,16 +5,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from slite_io.api import SliteApiClient
-from slite_io.api.notes import check_body_size, normalize_title
+from slite_io.api.notes import check_body_size, normalize_title, split_path
 from slite_io.documents import (
     DocumentRenderer,
     ReadOnlyHeader,
     SourceDocumentLoader,
+    relative_source_path,
     utc_now_string,
 )
 from slite_io.errors import DocumentError, SelectionError, SliteError
+from slite_io.folder_map import FolderMap
 from slite_io.models import (
     ActionName,
+    FolderAction,
     Note,
     SourceDocument,
     UploadAction,
@@ -32,12 +35,22 @@ class PlannedUpload:
     source: str
     title: str
     action: ActionName
+    folder: str = ""
+    target_folder_segments: tuple[str, ...] | None = None
     parent_note_id: str | None = None
     note_id: str | None = None
     note_url: str | None = None
     body: str | None = None
     reason: str | None = None
     warnings: tuple[str, ...] = ()
+
+
+@dataclass
+class BatchPlan:
+    """The result of planning a batch: note uploads plus folder resolutions."""
+
+    uploads: list[PlannedUpload]
+    folder_actions: list[FolderAction]
 
 
 class UploadPlanner:
@@ -67,6 +80,7 @@ class UploadPlanner:
         overwrite: bool,
         include_header: bool,
         header_edit_url: str | None,
+        header_template: str | None = None,
         synced_at: str | None = None,
     ) -> list[PlannedUpload]:
         """Plan one explicit source file and target note path."""
@@ -96,6 +110,7 @@ class UploadPlanner:
                 existing=existing,
                 include_header=include_header,
                 header_edit_url=header_edit_url,
+                header_template=header_template,
                 synced_at=synced_at or utc_now_string(),
             )
         ]
@@ -103,22 +118,45 @@ class UploadPlanner:
     def plan_batch(
         self,
         *,
-        target_folder: str,
+        target_folder: str | None = None,
+        folder_map: FolderMap | None = None,
+        create_parents: bool = False,
+        apply: bool = False,
         includes: list[str] | None,
         excludes: list[str] | None,
         overwrite: bool,
         include_header: bool,
         header_edit_url: str | None,
+        header_template: str | None = None,
         synced_at: str | None = None,
-    ) -> list[PlannedUpload]:
-        """Plan a flat batch from the current working directory."""
+    ) -> BatchPlan:
+        """Plan a batch from the current working directory.
+
+        Without a folder map, every selected file goes flat under
+        ``target_folder``, exactly as before. With a folder map, mapped files
+        go to their mapped folder; unmapped files fall back to
+        ``target_folder`` when given, or are skipped with a warning when not.
+        Without ``--folder-map`` and without ``--create-parents``, this method
+        is byte-for-byte the original flat batch: it still resolves the
+        target folder with a single ``resolve_folder`` call.
+
+        ``apply`` only changes how folder actions are worded: planning always
+        dry-runs, so a folder that does not exist yet is reported as "would
+        create" in preview and as "created" when the batch will write.
+        """
         log.debug(
-            "Planning batch upload: target=%r includes=%s excludes=%s overwrite=%s",
+            "Planning batch upload: target=%r includes=%s excludes=%s "
+            "overwrite=%s folder_map=%s create_parents=%s",
             target_folder,
             includes,
             excludes,
             overwrite,
+            folder_map is not None,
+            create_parents,
         )
+        if target_folder is None and folder_map is None:
+            raise SelectionError("Provide --target-folder, --folder-map, or both.")
+
         files = self.selector.select(
             includes=includes,
             excludes=excludes,
@@ -126,24 +164,152 @@ class UploadPlanner:
         if not files:
             raise SelectionError("No Markdown/MDX files matched the selection.")
 
-        target = self.client.notes.resolve_folder(target_folder)
-        children = self.client.notes.list_children(target.id)
-        existing_by_title: dict[str, list[Note]] = {}
-        for child in children:
-            existing_by_title.setdefault(normalize_title(child.title), []).append(child)
+        use_ensure = folder_map is not None or create_parents
+        selected = set(files)
 
-        documents: list[tuple[SourceDocument, PlannedUpload | None]] = []
+        if folder_map is not None:
+            for source in folder_map.entries:
+                if source not in selected:
+                    log.warning(
+                        "Folder map entry for %s is not selected by the "
+                        "include/exclude globs; it will not be uploaded.",
+                        source,
+                    )
+
+        target_segments: tuple[str, ...] | None = None
+        if target_folder is not None:
+            target_segments = tuple(split_path(target_folder))
+
+        assignments: dict[Path, tuple[str, ...]] = {}
+        for path in files:
+            mapped = folder_map.lookup(path) if folder_map is not None else None
+            if mapped is not None:
+                assignments[path] = mapped
+                log.debug("Mapped %s -> %s", path, "/".join(mapped))
+            elif target_segments is not None:
+                assignments[path] = target_segments
+            else:
+                log.warning(
+                    "No folder mapping or --target-folder for %s; skipping.", path
+                )
+
+        # Group by the key Slite matches on, keeping the first mapped spelling
+        # for display. Two spellings of the same folder must share one group,
+        # or duplicate-title detection would miss collisions between them.
+        groups: dict[tuple[str, ...], list[Path]] = {}
+        spellings: dict[tuple[str, ...], tuple[str, ...]] = {}
+        for path in files:
+            folder = assignments.get(path)
+            if folder is None:
+                continue
+            key = tuple(normalize_title(segment) for segment in folder)
+            spellings.setdefault(key, folder)
+            groups.setdefault(key, []).append(path)
+
+        synced_at = synced_at or utc_now_string()
+        folder_actions: list[FolderAction] = []
+        path_to_planned: dict[Path, PlannedUpload] = {}
+
+        for key in sorted(groups):
+            folder_segments = spellings[key]
+            display = "/".join(folder_segments)
+            if use_ensure:
+                note, created = self.client.notes.ensure_folder(
+                    folder_segments, create_parents=create_parents, dry_run=True
+                )
+            else:
+                assert target_folder is not None
+                note = self.client.notes.resolve_folder(target_folder)
+                created = []
+
+            if created:
+                existing_by_title: dict[str, list[Note]] = {}
+            else:
+                children = self.client.notes.list_children(note.id)
+                existing_by_title = {}
+                for child in children:
+                    existing_by_title.setdefault(
+                        normalize_title(child.title), []
+                    ).append(child)
+
+            group_planned = self._plan_group(
+                groups[key],
+                note=note,
+                existing_by_title=existing_by_title,
+                folder_display=display,
+                target_folder_segments=folder_segments if created else None,
+                overwrite=overwrite,
+                include_header=include_header,
+                header_template=header_template,
+                header_edit_url=header_edit_url,
+                synced_at=synced_at,
+            )
+
+            if use_ensure:
+                if created:
+                    was_created = apply and any(
+                        item.action == "create" for item in group_planned
+                    )
+                    verb = "created" if was_created else "would create"
+                    folder_actions.append(
+                        FolderAction(
+                            path=display,
+                            action="create",
+                            reason=f"{verb}: " + ", ".join(created),
+                        )
+                    )
+                else:
+                    folder_actions.append(
+                        FolderAction(
+                            path=display, action="skip", reason="already exists"
+                        )
+                    )
+
+            for file_path, item in zip(groups[key], group_planned, strict=True):
+                path_to_planned[file_path] = item
+
+        planned: list[PlannedUpload] = []
+        for path in files:
+            item = path_to_planned.get(path)
+            if item is None:
+                item = PlannedUpload(
+                    source=path.as_posix(),
+                    title=path.stem,
+                    action="skip",
+                    reason="no folder mapping and no --target-folder",
+                )
+            planned.append(item)
+
+        return BatchPlan(uploads=planned, folder_actions=folder_actions)
+
+    def _plan_group(
+        self,
+        files: list[Path],
+        *,
+        note: Note,
+        existing_by_title: dict[str, list[Note]],
+        folder_display: str,
+        target_folder_segments: tuple[str, ...] | None,
+        overwrite: bool,
+        include_header: bool,
+        header_edit_url: str | None,
+        header_template: str | None,
+        synced_at: str,
+    ) -> list[PlannedUpload]:
+        """Plan every selected file assigned to one resolved target folder."""
+        documents: list[tuple[SourceDocument | None, PlannedUpload | None]] = []
         for path in files:
             try:
                 document = self.loader.load(path)
             except DocumentError as exc:
                 documents.append(
                     (
-                        _failed_document(path),
+                        None,
                         PlannedUpload(
                             source=path.as_posix(),
                             title=path.stem,
                             action="fail",
+                            folder=folder_display,
                             reason=str(exc),
                         ),
                     )
@@ -157,6 +323,7 @@ class UploadPlanner:
                             source=document.path.as_posix(),
                             title=document.title,
                             action="skip",
+                            folder=folder_display,
                             reason="draft: true",
                             warnings=tuple(document.warnings),
                         ),
@@ -169,17 +336,18 @@ class UploadPlanner:
         for document, explicit in documents:
             if explicit is not None:
                 continue
+            assert document is not None
             title_counts[normalize_title(document.title)] = (
                 title_counts.get(normalize_title(document.title), 0) + 1
             )
 
-        synced_at = synced_at or utc_now_string()
         planned: list[PlannedUpload] = []
         for document, explicit in documents:
             if explicit is not None:
                 planned.append(explicit)
                 continue
 
+            assert document is not None
             key = normalize_title(document.title)
             if title_counts[key] > 1:
                 planned.append(
@@ -187,6 +355,7 @@ class UploadPlanner:
                         source=document.path.as_posix(),
                         title=document.title,
                         action="fail",
+                        folder=folder_display,
                         reason="duplicate title in this batch",
                         warnings=tuple(document.warnings),
                     )
@@ -200,6 +369,7 @@ class UploadPlanner:
                         source=document.path.as_posix(),
                         title=document.title,
                         action="fail",
+                        folder=folder_display,
                         reason="multiple existing Slite notes share this title",
                         warnings=tuple(document.warnings),
                     )
@@ -218,11 +388,14 @@ class UploadPlanner:
                 self._planned(
                     document,
                     action=action,
-                    parent_note_id=target.id,
+                    parent_note_id=note.id,
                     existing=existing,
                     include_header=include_header,
                     header_edit_url=header_edit_url,
+                    header_template=header_template,
                     synced_at=synced_at,
+                    folder=folder_display,
+                    target_folder_segments=target_folder_segments,
                 )
             )
 
@@ -237,7 +410,10 @@ class UploadPlanner:
         existing: Note | None,
         include_header: bool,
         header_edit_url: str | None,
+        header_template: str | None,
         synced_at: str,
+        folder: str = "",
+        target_folder_segments: tuple[str, ...] | None = None,
     ) -> PlannedUpload:
         """Build one plan item, including the rendered body payload."""
         log.debug(
@@ -251,6 +427,7 @@ class UploadPlanner:
                 source=document.path.as_posix(),
                 title=document.title,
                 action=action,
+                folder=folder,
                 note_id=existing.id if existing else None,
                 note_url=existing.url if existing else None,
                 reason="already exists",
@@ -260,7 +437,7 @@ class UploadPlanner:
         header = ReadOnlyHeader()
         edit_url = header.build_edit_url(
             template=header_edit_url,
-            filename=document.path.name,
+            filename=relative_source_path(document.path),
             file_basename=document.path.stem,
         )
         body = DocumentRenderer(header).render(
@@ -268,6 +445,7 @@ class UploadPlanner:
             synced_at=synced_at,
             edit_url=edit_url,
             include_header=include_header,
+            header_template=header_template,
         )
         try:
             check_body_size(body)
@@ -276,6 +454,7 @@ class UploadPlanner:
                 source=document.path.as_posix(),
                 title=document.title,
                 action="fail",
+                folder=folder,
                 reason=str(exc),
                 warnings=tuple(document.warnings),
             )
@@ -285,6 +464,8 @@ class UploadPlanner:
             source=document.path.as_posix(),
             title=document.title,
             action=action,
+            folder=folder,
+            target_folder_segments=target_folder_segments,
             parent_note_id=parent_note_id,
             note_id=existing.id if existing else None,
             note_url=existing.url if existing else None,
@@ -323,9 +504,19 @@ class UploadExecutor:
                 continue
             try:
                 if item.action == "create":
-                    assert item.parent_note_id is not None
+                    parent_note_id = item.parent_note_id
+                    if item.target_folder_segments is not None:
+                        # Only planned-created folders carry segments: their
+                        # plan-time parent id is a dry-run placeholder.
+                        folder_note, _ = self.client.notes.ensure_folder(
+                            item.target_folder_segments,
+                            create_parents=True,
+                            dry_run=False,
+                        )
+                        parent_note_id = folder_note.id
+                    assert parent_note_id is not None
                     note = self.client.notes.create_note(
-                        parent_note_id=item.parent_note_id,
+                        parent_note_id=parent_note_id,
                         title=item.title,
                         body=item.body or "",
                         body_format=upload_format,
@@ -348,6 +539,7 @@ class UploadExecutor:
                         source=item.source,
                         title=item.title,
                         action="fail",
+                        folder=item.folder,
                         reason=str(exc),
                         warnings=item.warnings,
                     )
@@ -365,6 +557,7 @@ class UploadExecutor:
                     source=item.source,
                     title=item.title,
                     action=item.action,
+                    folder=item.folder,
                     note_id=note.id,
                     url=note.url,
                     reason=item.reason,
@@ -381,17 +574,9 @@ class UploadExecutor:
             source=item.source,
             title=item.title,
             action=item.action,
+            folder=item.folder,
             note_id=item.note_id,
             url=item.note_url,
             reason=item.reason,
             warnings=item.warnings,
         )
-
-
-def _failed_document(path: Path) -> SourceDocument:
-    """Create a placeholder document for a file that failed to parse."""
-    return SourceDocument(
-        path=path,
-        title=path.stem,
-        body="",
-    )

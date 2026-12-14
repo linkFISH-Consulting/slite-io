@@ -3,8 +3,21 @@ description: Mirror Markdown/MDX files from the workspace into a Slite folder
 
 inputs:
   target-folder:
-    description: Absolute Slite folder path, starting at a root channel
-    required: true
+    description: >-
+      Absolute Slite folder path for files with no --folder-map entry.
+      Required unless folder-map is given.
+    required: false
+    default: ""
+  folder-map:
+    description: >-
+      Path to a YAML or JSON file mapping source files to target Slite
+      folders (see README.md).
+    required: false
+    default: ""
+  create-parents:
+    description: Create missing target folder segments instead of failing
+    required: false
+    default: "false"
   include-files:
     description: Single cwd-relative glob for files to upload
     required: true
@@ -14,6 +27,12 @@ inputs:
     default: ""
   header-edit-url:
     description: Edit URL template; supports {filename} and {file_basename}
+    required: false
+    default: ""
+  header-template:
+    description: >-
+      Full header template with {filename}, {file_basename}, {synced_at},
+      and {edit_url}; overrides the built-in header
     required: false
     default: ""
   upload-format:
@@ -47,25 +66,39 @@ runs:
       env:
         SLITE_API_KEY: ${{ inputs.slite-api-key }}
         TARGET_FOLDER: ${{ inputs.target-folder }}
+        FOLDER_MAP: ${{ inputs.folder-map }}
+        CREATE_PARENTS: ${{ inputs.create-parents }}
         INCLUDE_FILES: ${{ inputs.include-files }}
         EXCLUDE_FILES: ${{ inputs.exclude-files }}
         HEADER_EDIT_URL: ${{ inputs.header-edit-url }}
+        HEADER_TEMPLATE: ${{ inputs.header-template }}
         UPLOAD_FORMAT: ${{ inputs.upload-format }}
         OVERWRITE: ${{ inputs.overwrite }}
       run: |
         set -euo pipefail
         args=(
           upload-batch
-          --target-folder "$TARGET_FOLDER"
           --include-files "$INCLUDE_FILES"
           --upload-format "$UPLOAD_FORMAT"
           --apply
         )
+        if [ -n "$TARGET_FOLDER" ]; then
+          args+=(--target-folder "$TARGET_FOLDER")
+        fi
+        if [ -n "$FOLDER_MAP" ]; then
+          args+=(--folder-map "$FOLDER_MAP")
+        fi
+        if [ "$CREATE_PARENTS" = "true" ]; then
+          args+=(--create-parents)
+        fi
         if [ -n "$EXCLUDE_FILES" ]; then
           args+=(--exclude-files "$EXCLUDE_FILES")
         fi
         if [ -n "$HEADER_EDIT_URL" ]; then
           args+=(--header-edit-url "$HEADER_EDIT_URL")
+        fi
+        if [ -n "$HEADER_TEMPLATE" ]; then
+          args+=(--header-template "$HEADER_TEMPLATE")
         fi
         if [ "$OVERWRITE" = "true" ]; then
           args+=(--overwrite)

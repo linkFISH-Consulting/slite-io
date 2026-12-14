@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from slite_io.documents import (
     FrontmatterParser,
     ReadOnlyHeader,
@@ -9,6 +11,7 @@ from slite_io.documents import (
     TitleResolver,
     utc_now_string,
 )
+from slite_io.errors import DocumentError
 
 
 class TestFrontmatterParser:
@@ -94,6 +97,17 @@ class TestReadOnlyHeader:
 
         assert url == "https://git.example.com/org/docs/edit/main/auth.md"
 
+    def test_keeps_slashes_in_nested_edit_path(self):
+        header = ReadOnlyHeader()
+
+        url = header.build_edit_url(
+            template="https://git.example.com/org/docs/_edit/main/{filename}",
+            filename="docs/api/auth.mdx",
+            file_basename="auth",
+        )
+
+        assert url == "https://git.example.com/org/docs/_edit/main/docs/api/auth.mdx"
+
     def test_rejects_unknown_placeholder(self):
         header = ReadOnlyHeader()
 
@@ -107,6 +121,30 @@ class TestReadOnlyHeader:
             assert "Unknown placeholder" in str(exc)
         else:
             raise AssertionError("expected DocumentError")
+
+    def test_renders_custom_template(self):
+        rendered = ReadOnlyHeader().render(
+            source_path="docs/api/auth.mdx",
+            synced_at="2026-11-03 14:05 UTC",
+            edit_url="https://git.example.com/edit/docs/api/auth.mdx",
+            template=(
+                "> Spiegelung von {filename} ({file_basename})\n"
+                "> Bearbeiten: {edit_url} · {synced_at}"
+            ),
+        )
+
+        assert "> Spiegelung von docs/api/auth.mdx (auth)" in rendered
+        assert "https://git.example.com/edit/docs/api/auth.mdx" in rendered
+        assert rendered.endswith("\n\n")
+
+    def test_rejects_unknown_template_placeholder(self):
+        with pytest.raises(DocumentError, match="Unknown placeholder"):
+            ReadOnlyHeader().render(
+                source_path="docs/auth.md",
+                synced_at="2026-11-03 14:05 UTC",
+                edit_url=None,
+                template="Source: {unknown}",
+            )
 
     def test_renders_warning_and_sync_time(self):
         header = ReadOnlyHeader()
