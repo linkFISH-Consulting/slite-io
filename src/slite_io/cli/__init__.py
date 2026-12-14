@@ -13,7 +13,8 @@ from rich.text import Text
 
 from slite_io.api import DEFAULT_API_URL, SliteApiClient
 from slite_io.documents import SourceDocumentLoader
-from slite_io.errors import DocumentError, SliteIOError
+from slite_io.errors import DocumentError, SliteIOError, UsageError
+from slite_io.folder_map import FolderMapLoader
 from slite_io.logger import console_width, setup_logging_handler
 from slite_io.models import UploadAction, UploadFormat, UploadResult
 from slite_io.selection import FileSelector
@@ -123,6 +124,22 @@ def _highlight_last(path: str) -> Text:
 def _print_result(result: UploadResult) -> None:
     """Print an aligned summary table for all actions."""
     title = "Validation summary" if result.command == "validate" else "Upload summary"
+
+    if result.folder_actions:
+        folder_table = Table(title="Folder actions", show_lines=True)
+        folder_table.add_column("Action", no_wrap=True)
+        folder_table.add_column("Folder", overflow="fold")
+        folder_styles = {"create": "green", "skip": "yellow"}
+        for folder_action in result.folder_actions:
+            folder_table.add_row(
+                Text(
+                    folder_action.action,
+                    style=folder_styles.get(folder_action.action, "white"),
+                ),
+                Text(f"{folder_action.path} — {folder_action.reason or '-'}"),
+            )
+        Console(width=console_width()).print(folder_table)
+
     table = Table(title=title, show_lines=True)
     table.add_column("Action", no_wrap=True)
     table.add_column("Note", overflow="fold")
@@ -139,7 +156,8 @@ def _print_result(result: UploadResult) -> None:
         details = [action.reason] if action.reason else []
         details.extend(f"warning: {warning}" for warning in action.warnings)
         if result.command == "upload-batch":
-            slite_path = f"{result.target.rstrip('/')}/{action.title}"
+            folder = action.folder or result.target
+            slite_path = f"{folder.rstrip('/')}/{action.title}"
         elif result.command == "upload-single":
             slite_path = result.target
         else:
@@ -232,6 +250,16 @@ def upload_single(
             help="Edit URL with {filename} and {file_basename} placeholders.",
         ),
     ] = None,
+    header_template: Annotated[
+        str | None,
+        typer.Option(
+            "--header-template",
+            help=(
+                "Full header template with {filename}, {file_basename}, "
+                "{synced_at}, and {edit_url}; overrides the built-in header."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Upload one Markdown/MDX file to an explicit Slite note."""
     log.debug(
@@ -249,6 +277,7 @@ def upload_single(
         overwrite=overwrite,
         include_header=header,
         header_edit_url=header_edit_url,
+        header_template=header_template,
     )
     actions = UploadExecutor(client).execute(
         planned,
@@ -267,17 +296,38 @@ def upload_single(
 
 @app.command("upload-batch")
 @catch_exception(exception=SliteIOError, exit_code=1)
+@catch_exception(exception=UsageError, exit_code=2)
 def upload_batch(
     ctx: typer.Context,
     target_folder: Annotated[
-        str,
+        str | None,
         typer.Option(
             help=(
                 "Existing absolute root-channel folder, e.g. "
-                '"My private channel/Level 1/Level 2".'
+                '"My private channel/Level 1/Level 2". Used for files with no '
+                "--folder-map entry. Required unless --folder-map is given."
             )
         ),
-    ],
+    ] = None,
+    folder_map_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--folder-map",
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            readable=True,
+            resolve_path=True,
+            help="YAML or JSON file mapping source paths to target Slite folders.",
+        ),
+    ] = None,
+    create_parents: Annotated[
+        bool,
+        typer.Option(
+            "--create-parents",
+            help="Create missing target folder segments instead of failing.",
+        ),
+    ] = False,
     include_files: Annotated[
         list[str] | None,
         typer.Option(
@@ -324,37 +374,67 @@ def upload_batch(
             help="Edit URL with {filename} and {file_basename} placeholders.",
         ),
     ] = None,
+    header_template: Annotated[
+        str | None,
+        typer.Option(
+            "--header-template",
+            help=(
+                "Full header template with {filename}, {file_basename}, "
+                "{synced_at}, and {edit_url}; overrides the built-in header."
+            ),
+        ),
+    ] = None,
 ) -> None:
-    """Upload many files flat under one existing Slite folder."""
+    """Upload many files to one flat folder, or per-file with a folder map."""
     log.debug(
-        "Command upload-batch: target=%r includes=%s excludes=%s apply=%s "
-        "overwrite=%s format=%s",
+        "Command upload-batch: target=%r folder_map=%s create_parents=%s "
+        "includes=%s excludes=%s apply=%s overwrite=%s format=%s",
         target_folder,
+        folder_map_file,
+        create_parents,
         include_files,
         exclude_files,
         apply,
         overwrite,
         upload_format.value,
     )
+    if target_folder is None and folder_map_file is None:
+        raise UsageError("Provide --target-folder, --folder-map, or both.")
+
+    folder_map = None
+    if folder_map_file is not None:
+        log.debug("Loading folder map %s", folder_map_file)
+        folder_map = FolderMapLoader().load(folder_map_file)
+        log.info(
+            "Loaded folder map %s with %d entries",
+            folder_map_file,
+            len(folder_map.entries),
+        )
+
     client = _client(ctx)
-    planned = UploadPlanner(client).plan_batch(
+    batch_plan = UploadPlanner(client).plan_batch(
         target_folder=target_folder,
+        folder_map=folder_map,
+        create_parents=create_parents,
+        apply=apply,
         includes=include_files,
         excludes=exclude_files,
         overwrite=overwrite,
         include_header=header,
         header_edit_url=header_edit_url,
+        header_template=header_template,
     )
     actions = UploadExecutor(client).execute(
-        planned,
+        batch_plan.uploads,
         apply=apply,
         upload_format=upload_format,
     )
     result = UploadResult(
         command="upload-batch",
         apply=apply,
-        target=target_folder,
+        target=target_folder or "",
         actions=actions,
+        folder_actions=batch_plan.folder_actions,
     )
     _print_result(result)
     raise typer.Exit(code=result.exit_code())

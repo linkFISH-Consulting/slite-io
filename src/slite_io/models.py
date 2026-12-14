@@ -60,10 +60,20 @@ class UploadAction:
     source: str
     title: str
     action: ActionName
+    folder: str = ""
     note_id: str | None = None
     url: str | None = None
     reason: str | None = None
     warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FolderAction:
+    """The outcome of resolving, or creating, one target folder."""
+
+    path: str
+    action: Literal["create", "skip"]
+    reason: str | None = None
 
 
 @dataclass
@@ -74,6 +84,7 @@ class UploadResult:
     apply: bool
     target: str
     actions: list[UploadAction]
+    folder_actions: list[FolderAction] = field(default_factory=list)
 
     def summary(self) -> dict[str, int]:
         """Count actions by type."""

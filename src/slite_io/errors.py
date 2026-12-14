@@ -26,6 +26,14 @@ class AmbiguousTitleError(SliteError):
     """Multiple notes or channels share the requested title."""
 
 
+class UsageError(SliteIOError):
+    """The command line or a config file is missing or invalid."""
+
+
+class FolderMapError(UsageError):
+    """A ``--folder-map`` file is malformed, or maps an invalid source/target."""
+
+
 class DocumentError(SliteIOError):
     """A source document could not be read, parsed, or mapped to a repo path."""
 
