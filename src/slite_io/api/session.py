@@ -37,7 +37,7 @@ class SliteApiSession(requests.Session):
             {
                 "Accept": "application/json",
                 "x-slite-api-key": api_key,
-                "User-Agent": "slite-io/0.2.0",
+                "User-Agent": "slite-io/0.2.1",
             }
         )
 
