@@ -7,7 +7,7 @@ import pytest
 import requests
 
 from slite_io.api.notes import NotesApiClient, check_body_size
-from slite_io.errors import AmbiguousTitleError, SliteAPIError
+from slite_io.errors import AmbiguousTitleError, NoteNotFoundError, SliteAPIError
 from slite_io.models import UploadFormat
 
 
@@ -155,3 +155,217 @@ class TestNotesApiClient:
     def test_body_size_limit(self):
         with pytest.raises(SliteAPIError):
             check_body_size("x" * 1_000_001)
+
+
+class TestEnsureFolder:
+    def test_resolves_existing_chain_without_creating(self):
+        session = Mock()
+        session.get.side_effect = [
+            _response({"nbPages": 1, "hits": [{"id": "root-1", "title": "Root"}]}),
+            _response(
+                {
+                    "hasNextPage": False,
+                    "nextCursor": None,
+                    "notes": [{"id": "a-1", "title": "A", "parentNoteId": "root-1"}],
+                }
+            ),
+        ]
+        client = NotesApiClient(session)
+
+        note, created = client.ensure_folder(
+            "Root/A", create_parents=False, dry_run=False
+        )
+
+        assert note.id == "a-1"
+        assert created == []
+        session.request.assert_not_called()
+
+    def test_strict_missing_folder_raises(self):
+        session = Mock()
+        session.get.side_effect = [
+            _response({"nbPages": 1, "hits": [{"id": "root-1", "title": "Root"}]}),
+            _response({"hasNextPage": False, "nextCursor": None, "notes": []}),
+        ]
+        client = NotesApiClient(session)
+
+        with pytest.raises(NoteNotFoundError):
+            client.ensure_folder("Root/Missing", create_parents=False, dry_run=False)
+
+        session.request.assert_not_called()
+
+    def test_dry_run_with_create_parents_never_writes(self):
+        session = Mock()
+        session.get.side_effect = [
+            _response({"nbPages": 1, "hits": [{"id": "root-1", "title": "Root"}]}),
+            _response({"hasNextPage": False, "nextCursor": None, "notes": []}),
+        ]
+        client = NotesApiClient(session)
+
+        note, created = client.ensure_folder(
+            "Root/New", create_parents=True, dry_run=True
+        )
+
+        assert created == ["New"]
+        assert note.title == "New"
+        session.request.assert_not_called()
+
+    def test_dry_run_with_two_missing_segments_never_writes(self):
+        session = Mock()
+        session.get.side_effect = [
+            _response({"nbPages": 1, "hits": [{"id": "root-1", "title": "Root"}]}),
+            _response({"hasNextPage": False, "nextCursor": None, "notes": []}),
+        ]
+        client = NotesApiClient(session)
+
+        note, created = client.ensure_folder(
+            ("Root", "New1", "New2"), create_parents=True, dry_run=True
+        )
+
+        assert created == ["New1", "New2"]
+        assert note.id == "(pending) Root/New1/New2"
+        assert note.title == "New2"
+        assert note.parent_note_id == "root-1"
+        # One root search plus one children listing; the second missing level
+        # is never queried through its synthetic placeholder.
+        assert session.get.call_count == 2
+        assert session.get.call_args_list[1].args[0] == "/notes/root-1/children"
+        session.request.assert_not_called()
+
+    def test_create_parents_creates_two_missing_segments(self):
+        session = Mock()
+        session.get.side_effect = [
+            _response({"nbPages": 1, "hits": [{"id": "root-1", "title": "Root"}]}),
+            _response({"hasNextPage": False, "nextCursor": None, "notes": []}),
+            _response({"hasNextPage": False, "nextCursor": None, "notes": []}),
+        ]
+        session.request.side_effect = [
+            _response({"id": "new-1", "title": "New1", "parentNoteId": "root-1"}),
+            _response({"id": "new-2", "title": "New2", "parentNoteId": "new-1"}),
+        ]
+        client = NotesApiClient(session)
+
+        note, created = client.ensure_folder(
+            ("Root", "New1", "New2"), create_parents=True, dry_run=False
+        )
+
+        assert created == ["New1", "New2"]
+        assert note.id == "new-2"
+        assert session.request.call_count == 2
+        assert session.request.call_args_list[0].kwargs["json"]["title"] == "New1"
+        assert session.request.call_args_list[1].kwargs["json"]["title"] == "New2"
+
+    def test_create_parents_creates_missing_segment(self):
+        session = Mock()
+        session.get.side_effect = [
+            _response({"nbPages": 1, "hits": [{"id": "root-1", "title": "Root"}]}),
+            _response({"hasNextPage": False, "nextCursor": None, "notes": []}),
+        ]
+        session.request.return_value = _response(
+            {"id": "new-1", "title": "New", "parentNoteId": "root-1"}
+        )
+        client = NotesApiClient(session)
+
+        note, created = client.ensure_folder(
+            "Root/New", create_parents=True, dry_run=False
+        )
+
+        assert note.id == "new-1"
+        assert created == ["New"]
+        session.request.assert_called_once()
+        assert session.request.call_args.kwargs["json"]["title"] == "New"
+
+    def test_accepts_presplit_segments(self):
+        session = Mock()
+        session.get.side_effect = [
+            _response({"nbPages": 1, "hits": [{"id": "root-1", "title": "Root"}]}),
+            _response(
+                {
+                    "hasNextPage": False,
+                    "nextCursor": None,
+                    "notes": [{"id": "a-1", "title": "A", "parentNoteId": "root-1"}],
+                }
+            ),
+        ]
+        client = NotesApiClient(session)
+
+        note, created = client.ensure_folder(
+            ["Root", "A"], create_parents=False, dry_run=False
+        )
+
+        assert note.id == "a-1"
+        assert created == []
+
+    def test_repeated_paths_cost_one_children_listing(self):
+        session = Mock()
+        session.get.side_effect = [
+            _response({"nbPages": 1, "hits": [{"id": "root-1", "title": "Root"}]}),
+            _response(
+                {
+                    "hasNextPage": False,
+                    "nextCursor": None,
+                    "notes": [{"id": "a-1", "title": "A", "parentNoteId": "root-1"}],
+                }
+            ),
+            _response(
+                {
+                    "hasNextPage": False,
+                    "nextCursor": None,
+                    "notes": [{"id": "b-1", "title": "B", "parentNoteId": "a-1"}],
+                }
+            ),
+        ]
+        client = NotesApiClient(session)
+
+        first, _ = client.ensure_folder("Root/A/B", create_parents=False)
+        second, _ = client.ensure_folder("Root/A/B", create_parents=False)
+
+        assert first.id == second.id == "b-1"
+        assert session.get.call_count == 3
+
+        # A sibling under the cached "Root/A" prefix costs one more call.
+        session.get.side_effect = [
+            _response(
+                {
+                    "hasNextPage": False,
+                    "nextCursor": None,
+                    "notes": [{"id": "c-1", "title": "C", "parentNoteId": "a-1"}],
+                }
+            ),
+        ]
+        third, _ = client.ensure_folder("Root/A/C", create_parents=False)
+
+        assert third.id == "c-1"
+        assert session.get.call_count == 4
+
+    def test_cache_keys_ignore_title_case_and_spacing(self):
+        session = Mock()
+        session.get.side_effect = [
+            _response({"nbPages": 1, "hits": [{"id": "root-1", "title": "Root"}]}),
+            _response(
+                {
+                    "hasNextPage": False,
+                    "nextCursor": None,
+                    "notes": [{"id": "a-1", "title": "A", "parentNoteId": "root-1"}],
+                }
+            ),
+        ]
+        client = NotesApiClient(session)
+
+        first, _ = client.ensure_folder("Root/A", create_parents=False)
+        second, _ = client.ensure_folder("root / a", create_parents=False)
+
+        assert first.id == second.id == "a-1"
+        assert session.get.call_count == 2
+
+    def test_resolve_folder_delegates_strictly(self):
+        session = Mock()
+        session.get.side_effect = [
+            _response({"nbPages": 1, "hits": [{"id": "root-1", "title": "Root"}]}),
+            _response({"hasNextPage": False, "nextCursor": None, "notes": []}),
+        ]
+        client = NotesApiClient(session)
+
+        with pytest.raises(NoteNotFoundError):
+            client.resolve_folder("Root/Missing")
+
+        session.request.assert_not_called()
