@@ -19,6 +19,7 @@ log = logging.getLogger("slite_io")
 HEADER_TEMPLATE_PLACEHOLDERS = (
     "{filename}",
     "{file_basename}",
+    "{file_path_stem}",
     "{synced_at}",
     "{edit_url}",
 )
@@ -267,6 +268,7 @@ class ReadOnlyHeader:
             values = {
                 "filename": source_path,
                 "file_basename": Path(source_path).stem,
+                "file_path_stem": Path(source_path).with_suffix("").as_posix(),
                 "synced_at": synced_at,
                 "edit_url": edit_url or "",
             }
