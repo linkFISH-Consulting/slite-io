@@ -64,6 +64,7 @@ precedence over it. Supported placeholders:
 
 - `{filename}`: cwd-relative source path, for example `docs/api/auth.mdx`
 - `{file_basename}`: file name without extension, for example `auth`
+- `{file_path_stem}`: cwd-relative path without extension, for example `docs/api/auth`
 - `{synced_at}`: sync timestamp, for example `2026-11-03 14:05 UTC`
 - `{edit_url}`: expanded `--header-edit-url`, empty when it is not set
 
@@ -183,7 +184,7 @@ use the CLI directly for previews or single-note uploads.
 | `include-files` | yes | — | Single cwd-relative include glob |
 | `exclude-files` | no | — | Single cwd-relative exclude glob |
 | `header-edit-url` | no | — | Edit URL template; `{filename}` is the cwd-relative path, `{file_basename}` the file name without extension |
-| `header-template` | no | — | Full header template with `{filename}`, `{file_basename}`, `{synced_at}`, and `{edit_url}`; overrides the built-in header |
+| `header-template` | no | — | Full header template with `{filename}`, `{file_basename}`, `{file_path_stem}`, `{synced_at}`, and `{edit_url}`; overrides the built-in header |
 | `upload-format` | no | `markdown` | `markdown` or `sliteml` |
 | `overwrite` | no | `true` | Update existing notes instead of skipping |
 | `slite-api-key` | yes | — | Slite API key |

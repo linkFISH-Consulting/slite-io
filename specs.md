@@ -397,13 +397,15 @@ change the target, or alter the source body. If `--no-header` is used,
 |---|---|
 | `--header / --no-header` | Prepend the generated read-only header to the Slite note. Default on. |
 | `--header-edit-url TEMPLATE` | Edit URL template. Supported placeholders: `{filename}` (cwd-relative path with extension) and `{file_basename}` (without extension). |
-| `--header-template TEMPLATE` | Replaces the built-in header. Supported placeholders: `{filename}`, `{file_basename}`, `{synced_at}`, and `{edit_url}`. Takes precedence over the built-in header. |
+| `--header-template TEMPLATE` | Replaces the built-in header. Supported placeholders: `{filename}`, `{file_basename}`, `{file_path_stem}`, `{synced_at}`, and `{edit_url}`. Takes precedence over the built-in header. |
 
 `--header-template` rules:
 
 - `{filename}` is the cwd-relative source path with slashes preserved,
   for example `docs/api/auth.mdx`.
 - `{file_basename}` is the file name without extension, for example `auth`.
+- `{file_path_stem}` is the cwd-relative source path without extension, for
+  example `docs/api/auth`.
 - `{synced_at}` is the sync timestamp, for example `2026-11-03 14:05 UTC`.
 - `{edit_url}` is the expanded `--header-edit-url`, or an empty string when no
   edit URL is configured.
