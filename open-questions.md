@@ -8,6 +8,10 @@ reliable mirror.
 
 ## 1. In-document heading links are lost when updating a note
 
+> [!NOTE]
+> Update 2026-12-15
+> Should work now: Slite fixed this bug very quickly after reporting.
+
 On first creation, Markdown heading links are converted correctly. On update,
 the same Markdown produces a different result and the links are lost.
 

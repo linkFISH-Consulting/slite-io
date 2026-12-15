@@ -6,9 +6,6 @@ Mirror Markdown/MDX documentation from a Git repository into Slite notes.
 Slite as a **read-only, clearly labelled mirror**. The Slite copy is generated
 from the repository; manual edits in Slite are overwritten by the next sync.
 
-**Status:** Phase 0 CLI implemented. See [`specs.md`](specs.md) for the full
-design and future phases.
-
 ## Install and run
 
 ```bash
@@ -138,7 +135,7 @@ slite-io -v upload-batch --include-files "docs/**/*.md" --target-folder "Channel
 - `-vv`: adds level, time, and local tracebacks.
 - `-vvv`: includes third-party modules and logger names.
 
-## Use as a Forgejo action
+## Use as a Forgejo or Github action
 
 The repository root contains a composite `action.yml`. A consuming repository
 only needs a workflow that checks out its own files and invokes this action.
@@ -205,57 +202,6 @@ Slite permission:
 - the sync overwrites manual edits,
 - the tool never claims to lock the note.
 
-See the feature support matrix in [`specs.md`](specs.md#111-feature-support-matrix).
-
-## Repository layout
-
-```text
-README.md
-LICENSE                   # MIT
-action.yml                # reusable Forgejo composite action
-specs.md                  # full specification
-open-questions.md         # questions for the Slite API team
-src/slite_io/             # implementation
-tests/unit/               # unit tests
-examples/                 # feature-tour fixture
-```
-
-
-## Architecture
-
-```mermaid
-flowchart TB
-    CLI["Typer CLI<br/>upload-single · upload-batch · validate · doctor"]
-    CTX["SliteContext<br/>lazily creates the client"]
-    PLAN["UploadPlanner<br/>target resolution · create/update/skip"]
-    SEL["FileSelector<br/>expand paths · include/exclude"]
-    LOAD["SourceDocumentLoader"]
-    FM["FrontmatterParser<br/>ruamel.yaml"]
-    TITLE["TitleResolver<br/>precedence · H1 stripping"]
-    HEAD["ReadOnlyHeader / DocumentRenderer"]
-    EXEC["UploadExecutor<br/>preview or write"]
-    API["SliteApiClient"]
-    NOTES["NotesApiClient<br/>roots · children · create/update"]
-    SESS["SliteApiSession<br/>auth · retries · base URL"]
-    SLITE[("Slite API")]
-    RESULT["UploadResult / UploadAction"]
-
-    CLI --> CTX
-    CLI --> PLAN
-    CTX --> API
-    PLAN --> SEL
-    PLAN --> LOAD
-    PLAN --> HEAD
-    PLAN --> API
-    LOAD --> FM
-    LOAD --> TITLE
-    EXEC --> API
-    API --> NOTES
-    NOTES --> SESS
-    SESS --> SLITE
-    PLAN --> RESULT
-    EXEC --> RESULT
-```
 
 ## Progress
 
